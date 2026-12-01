@@ -2,7 +2,11 @@
 name = "wallet-api"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["fastapi", "uvicorn", "httpx", "pytest"]
+dependencies = ["fastapi", "uvicorn"]
+
+# Test-only tools; `uv run` installs this group by default.
+[dependency-groups]
+dev = ["pytest", "httpx"]
 
 [build-system]
 requires = ["setuptools"]
@@ -14,3 +18,5 @@ packages = ["wallet"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Starlette's notice about its own test client; not about our code.
+filterwarnings = ["ignore:Using .httpx. with"]

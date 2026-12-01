@@ -49,11 +49,16 @@ class WalletService:
         if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
             raise InvalidRequest("amount must be a positive integer (paise)")
 
+    def _credit(self, account_id, amount):
+        # Raising rolls back the whole transaction (including a transfer's debit).
+        if not self.repo.credit(account_id, amount):
+            raise InvalidRequest(f"Account {account_id} would exceed the maximum balance")
+
     def _deposit(self, account_id, amount):
         """Add money to one account. Runs inside the caller's transaction."""
         self._check_amount(amount)
         self._balance(account_id)
-        self.repo.credit(account_id, amount)
+        self._credit(account_id, amount)
         tx_id = self.repo.record_transaction("deposit", None, account_id, amount)
         return {
             "transaction_id": tx_id,
@@ -72,7 +77,7 @@ class WalletService:
         if not self.repo.debit_if_sufficient(from_id, amount):
             # Raising rolls back the whole transaction, so nothing has moved.
             raise InsufficientFunds(f"Account {from_id} has {from_bal} paise, needs {amount}")
-        self.repo.credit(to_id, amount)
+        self._credit(to_id, amount)
         tx_id = self.repo.record_transaction("transfer", from_id, to_id, amount)
         return {
             "transaction_id": tx_id,

@@ -18,17 +18,19 @@ Fallback without uv: `python -m venv .venv && . .venv/bin/activate && pip instal
 uv run pytest -q
 ```
 
+Without uv: `pip install -e . pytest httpx && pytest -q`.
+
 ## API
 
 | Method | Path | Body | Success | Errors |
 |---|---|---|---|---|
-| POST | `/accounts` | none | `201 {id, balance}` | |
-| GET | `/accounts/{id}` | | `200 {id, balance}` | 404 |
-| POST | `/accounts/{id}/deposits` | `{amount}` | `201` | 404, 422 |
-| POST | `/transfers` | `{from_account_id, to_account_id, amount}` | `201` | 404, 409, 422 |
+| POST | `/accounts` | none | `201 {id, balance}` | 503 |
+| GET | `/accounts/{id}` | | `200 {id, balance}` | 404, 422 |
+| POST | `/accounts/{id}/deposits` | `{amount}` | `201` | 404, 422, 503 |
+| POST | `/transfers` | `{from_account_id, to_account_id, amount}` | `201` | 404, 409, 422, 503 |
 | GET | `/health` | | `200 {status: "ok"}` | |
 
-Errors look like `{"error": {"code": "insufficient_funds", "message": "..."}}`. Codes: `not_found`, `insufficient_funds`, `invalid_request`, `idempotency_key_mismatch`.
+Errors look like `{"error": {"code": "insufficient_funds", "message": "..."}}`. Codes: `not_found`, `insufficient_funds`, `invalid_request`, `idempotency_key_mismatch`, `unavailable`. A 503 (`unavailable`, with a `Retry-After` header) means another writer held the database lock for over 5 seconds; nothing changed, so retrying is safe. Ids must be between 1 and 2^63-1 and amounts between 1 and 10^15, otherwise 422.
 
 ## curl examples
 
@@ -51,7 +53,6 @@ curl -s localhost:8000/health
 - `wallet/repository.py`: `WalletRepository` protocol, the storage contract.
 - `wallet/sqlite_repository.py`: SQLite implementation (schema, transactions).
 
-See ARCHITECTURE.md for the layering rationale.
 
 ## Decisions
 
@@ -72,9 +73,3 @@ Auth, users, currencies other than INR, withdrawals, pagination, a transaction h
 - Derive balance from a double-entry ledger instead of a mutable `balance` column, with a periodic reconciliation check.
 - Expire idempotency keys (TTL) and scope them per client.
 - Auth so only an account's owner can move its money.
-
-## How I used the AI tool
-
-Claude Code was used. Opus wrote ARCHITECTURE.md; Sonnet implemented it.
-
-TODO (author): add your own notes here on where you stopped and what you would change personally.

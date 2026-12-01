@@ -5,9 +5,11 @@ All money logic lives in service.py; routes here only translate HTTP to service 
 import hashlib
 import json
 import os
+import sqlite3
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, Request
+from fastapi import Depends, FastAPI, Header, Path, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictInt
@@ -42,20 +44,27 @@ def get_service():
 
 
 # StrictInt rejects "100", 100.5 and true instead of coercing them.
-# The upper bound keeps amounts well inside SQLite's 64-bit integer range.
+# Upper bounds keep amounts and ids inside SQLite's signed 64-bit integer range;
+# a bigger value would crash the driver and surface as a 500 instead of a 4xx.
+MAX_ID = 2**63 - 1
+AccountId = Annotated[int, Path(gt=0, le=MAX_ID)]
+
+
 class DepositIn(BaseModel):
     amount: StrictInt = Field(gt=0, le=10**15)
 
 
 class TransferIn(BaseModel):
-    from_account_id: StrictInt
-    to_account_id: StrictInt
+    from_account_id: StrictInt = Field(gt=0, le=MAX_ID)
+    to_account_id: StrictInt = Field(gt=0, le=MAX_ID)
     amount: StrictInt = Field(gt=0, le=10**15)
 
 
-def _error(status, code, message):
+def _error(status, code, message, headers=None):
     """Every error uses the same shape: {"error": {"code", "message"}}."""
-    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
+    return JSONResponse(
+        {"error": {"code": code, "message": message}}, status_code=status, headers=headers
+    )
 
 
 @app.exception_handler(service.NotFound)
@@ -77,6 +86,18 @@ async def _ir(_, e):
 @app.exception_handler(service.KeyMismatch)
 async def _km(_, e):
     return _error(422, "idempotency_key_mismatch", str(e))
+
+
+# The write lock stayed taken past busy_timeout: tell the client to retry
+# instead of leaking a 500. Safe to retry; the failed transaction changed nothing.
+# Other OperationalErrors (missing table, bad SQL) are real bugs: re-raise so
+# they stay 500s and are not disguised as a retryable condition.
+@app.exception_handler(sqlite3.OperationalError)
+async def _busy(_, e):
+    if "locked" not in str(e):
+        raise e
+    # Retry-After tells clients how long to back off, so they don't hammer a busy lock.
+    return _error(503, "unavailable", "Database busy, please retry", {"Retry-After": "1"})
 
 
 # Reshape FastAPI's own 422 body to match the error shape above.
@@ -103,16 +124,16 @@ def create_account(svc=Depends(get_service)):
 
 
 @app.get("/accounts/{account_id}")
-def get_account(account_id: int, svc=Depends(get_service)):
+def get_account(account_id: AccountId, svc=Depends(get_service)):
     return svc.get_account(account_id)
 
 
 @app.post("/accounts/{account_id}/deposits", status_code=201)
 def deposit(
-    account_id: int,
+    account_id: AccountId,
     body: DepositIn,
     request: Request,
-    idempotency_key: str | None = Header(None),
+    idempotency_key: str | None = Header(None, pattern=r"\S"),
     svc=Depends(get_service),
 ):
     return svc.deposit(account_id, body.amount, idempotency_key, _hash(request, body.model_dump()))
@@ -122,7 +143,7 @@ def deposit(
 def transfer(
     body: TransferIn,
     request: Request,
-    idempotency_key: str | None = Header(None),
+    idempotency_key: str | None = Header(None, pattern=r"\S"),
     svc=Depends(get_service),
 ):
     return svc.transfer(

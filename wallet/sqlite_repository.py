@@ -26,20 +26,26 @@ CREATE TABLE IF NOT EXISTS transactions (
 CREATE TABLE IF NOT EXISTS idempotency_keys (
     key           TEXT    PRIMARY KEY,
     request_hash  TEXT    NOT NULL,
-    status_code   INTEGER NOT NULL,
     response_body TEXT    NOT NULL,
     created_at    TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 """
 
 
+# How long a writer waits for the lock. A module constant so tests can shorten it.
+BUSY_MS = 5000
+
+# SQLite turns an integer overflow into a float without any error, which would
+# silently make balances inexact. credit() refuses to go past this instead.
+MAX_BALANCE = 2**63 - 1
+
+
 def connect(path):
     """Open a new connection. Callers must not share it across threads."""
     # isolation_level=None: we issue BEGIN/COMMIT ourselves in transaction().
     conn = sqlite3.connect(path, isolation_level=None)
-    conn.execute("PRAGMA journal_mode=WAL")  # readers don't block the writer
     conn.execute("PRAGMA foreign_keys=ON")  # off by default in SQLite
-    conn.execute("PRAGMA busy_timeout=5000")  # wait for the write lock instead of failing at once
+    conn.execute(f"PRAGMA busy_timeout={BUSY_MS}")  # wait for the write lock instead of failing at once
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -48,6 +54,9 @@ def init(path):
     """Create tables if missing. Safe to run on every startup."""
     conn = connect(path)
     try:
+        # WAL (readers don't block the writer) is stored in the file, so setting
+        # it once here covers every later connection.
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
     finally:
         conn.close()
@@ -88,7 +97,12 @@ class SqliteWalletRepository:
         return cur.rowcount == 1
 
     def credit(self, account_id, amount):
-        self.conn.execute("UPDATE accounts SET balance = balance + ? WHERE id = ?", (amount, account_id))
+        # The balance guard makes the add refuse instead of overflowing into a float.
+        cur = self.conn.execute(
+            "UPDATE accounts SET balance = balance + ? WHERE id = ? AND balance <= ? - ?",
+            (amount, account_id, MAX_BALANCE, amount),
+        )
+        return cur.rowcount == 1
 
     def record_transaction(self, kind, from_id, to_id, amount):
         cur = self.conn.execute(
@@ -104,9 +118,8 @@ class SqliteWalletRepository:
         return None if row is None else (row["request_hash"], json.loads(row["response_body"]))
 
     def save_idempotent(self, key, request_hash, response):
-        # status_code is always 201: only successful creations are ever stored.
+        # Only successful results are ever stored, so no status code is kept.
         self.conn.execute(
-            "INSERT INTO idempotency_keys (key, request_hash, status_code, response_body) "
-            "VALUES (?, ?, 201, ?)",
+            "INSERT INTO idempotency_keys (key, request_hash, response_body) VALUES (?, ?, ?)",
             (key, request_hash, json.dumps(response)),
         )

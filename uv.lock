@@ -392,15 +392,23 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
+    { name = "uvicorn" },
+]
+
+[package.dev-dependencies]
+dev = [
     { name = "httpx" },
     { name = "pytest" },
-    { name = "uvicorn" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "fastapi" },
+    { name = "uvicorn" },
+]
+
+[package.metadata.requires-dev]
+dev = [
     { name = "httpx" },
     { name = "pytest" },
-    { name = "uvicorn" },
 ]

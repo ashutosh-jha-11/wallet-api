@@ -30,8 +30,9 @@ class WalletRepository(Protocol):
         """
         ...
 
-    def credit(self, account_id: int, amount: int) -> None:
-        """Add amount to an existing account."""
+    def credit(self, account_id: int, amount: int) -> bool:
+        """Add amount to an existing account. False means it would exceed the
+        largest balance the backend can hold exactly, and nothing changed."""
         ...
 
     def record_transaction(self, kind: str, from_id: int | None, to_id: int, amount: int) -> int:
