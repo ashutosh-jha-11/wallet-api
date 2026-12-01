@@ -67,3 +67,36 @@ def test_idempotent_transfer(client):
     assert r3.status_code == 422
     assert r3.json()["error"]["code"] == "idempotency_key_mismatch"
     assert balance(client, a) == 600
+
+
+def test_concurrent_transfers_conserve_money(client, db_path):
+    import random
+    from concurrent.futures import ThreadPoolExecutor
+
+    from wallet import db
+
+    ids = [new_account(client, 10_000) for _ in range(5)]
+
+    def work(_):
+        a, b = random.sample(ids, 2)
+        amt = random.randint(1, 3000)
+        conn = db.connect(db_path)
+        try:
+            db.transfer(conn, a, b, amt)
+            return amt
+        except db.InsufficientFunds:
+            return 0
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(20) as ex:
+        done = list(ex.map(work, range(200)))
+
+    balances = [balance(client, i) for i in ids]
+    assert sum(balances) == 50_000
+    assert min(balances) >= 0
+    conn = db.connect(db_path)
+    ledger = conn.execute("SELECT COALESCE(SUM(amount),0), COUNT(*) FROM transactions WHERE kind='transfer'").fetchone()
+    conn.close()
+    assert ledger[0] == sum(done)
+    assert ledger[1] == sum(1 for d in done if d)
