@@ -1,0 +1,54 @@
+import pytest
+
+
+def new_account(client, deposit=0):
+    acc = client.post("/accounts").json()
+    if deposit:
+        assert client.post(f"/accounts/{acc['id']}/deposits", json={"amount": deposit}).status_code == 201
+    return acc["id"]
+
+
+def balance(client, acc_id):
+    return client.get(f"/accounts/{acc_id}").json()["balance"]
+
+
+def test_transfer_succeeds(client):
+    a, b = new_account(client, 1000), new_account(client)
+    r = client.post("/transfers", json={"from_account_id": a, "to_account_id": b, "amount": 400})
+    assert r.status_code == 201
+    assert (balance(client, a), balance(client, b)) == (600, 400)
+
+
+def test_transfer_refused_when_insufficient(client):
+    a, b = new_account(client, 300), new_account(client)
+    r = client.post("/transfers", json={"from_account_id": a, "to_account_id": b, "amount": 500})
+    assert r.status_code == 409
+    assert r.json()["error"]["code"] == "insufficient_funds"
+    assert (balance(client, a), balance(client, b)) == (300, 0)
+
+
+@pytest.mark.parametrize("amount", [0, -5, 1.5, "100", True])
+def test_invalid_amounts_rejected(client, amount):
+    a, b = new_account(client, 1000), new_account(client)
+    r = client.post(f"/accounts/{a}/deposits", json={"amount": amount})
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "invalid_request"
+    r = client.post("/transfers", json={"from_account_id": a, "to_account_id": b, "amount": amount})
+    assert r.status_code == 422
+    assert (balance(client, a), balance(client, b)) == (1000, 0)
+
+
+def test_self_transfer_rejected(client):
+    a = new_account(client, 1000)
+    r = client.post("/transfers", json={"from_account_id": a, "to_account_id": a, "amount": 10})
+    assert r.status_code == 422
+    assert balance(client, a) == 1000
+
+
+def test_unknown_account(client):
+    a = new_account(client, 100)
+    assert client.get("/accounts/999").status_code == 404
+    assert client.post("/accounts/999/deposits", json={"amount": 5}).status_code == 404
+    r = client.post("/transfers", json={"from_account_id": a, "to_account_id": 999, "amount": 5})
+    assert r.status_code == 404
+    assert balance(client, a) == 100
