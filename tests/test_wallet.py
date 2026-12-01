@@ -100,3 +100,14 @@ def test_concurrent_transfers_conserve_money(client, db_path):
     conn.close()
     assert ledger[0] == sum(done)
     assert ledger[1] == sum(1 for d in done if d)
+
+
+def test_data_survives_restart(db_path):
+    from fastapi.testclient import TestClient
+
+    from wallet.app import app
+
+    with TestClient(app) as c1:
+        a = new_account(c1, 700)
+    with TestClient(app) as c2:
+        assert balance(c2, a) == 700
