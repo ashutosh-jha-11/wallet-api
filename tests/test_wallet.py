@@ -52,3 +52,18 @@ def test_unknown_account(client):
     r = client.post("/transfers", json={"from_account_id": a, "to_account_id": 999, "amount": 5})
     assert r.status_code == 404
     assert balance(client, a) == 100
+
+
+def test_idempotent_transfer(client):
+    a, b = new_account(client, 1000), new_account(client)
+    body = {"from_account_id": a, "to_account_id": b, "amount": 400}
+    h = {"Idempotency-Key": "k1"}
+    r1 = client.post("/transfers", json=body, headers=h)
+    r2 = client.post("/transfers", json=body, headers=h)
+    assert r1.status_code == r2.status_code == 201
+    assert r1.json() == r2.json()
+    assert (balance(client, a), balance(client, b)) == (600, 400)
+    r3 = client.post("/transfers", json={**body, "amount": 100}, headers=h)
+    assert r3.status_code == 422
+    assert r3.json()["error"]["code"] == "idempotency_key_mismatch"
+    assert balance(client, a) == 600
