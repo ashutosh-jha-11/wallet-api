@@ -79,7 +79,8 @@ def test_concurrent_transfers_conserve_money(client, db_path):
     import random
     from concurrent.futures import ThreadPoolExecutor
 
-    from wallet import db
+    from wallet.service import InsufficientFunds, WalletService
+    from wallet.sqlite_repository import SqliteWalletRepository
 
     ids = [new_account(client, 10_000) for _ in range(5)]
 
@@ -87,14 +88,14 @@ def test_concurrent_transfers_conserve_money(client, db_path):
         a, b = random.sample(ids, 2)
         amt = random.randint(1, 3000)
         # Each worker gets its own connection, like each HTTP request does.
-        conn = db.connect(db_path)
+        repo = SqliteWalletRepository(db_path)
         try:
-            db.transfer(conn, a, b, amt)
+            WalletService(repo).transfer(a, b, amt)
             return amt
-        except db.InsufficientFunds:
+        except InsufficientFunds:
             return 0
         finally:
-            conn.close()
+            repo.close()
 
     with ThreadPoolExecutor(20) as ex:
         done = list(ex.map(work, range(200)))
@@ -103,9 +104,11 @@ def test_concurrent_transfers_conserve_money(client, db_path):
     assert sum(balances) == 50_000
     assert min(balances) >= 0
     # The ledger must agree with what the workers saw succeed.
-    conn = db.connect(db_path)
-    ledger = conn.execute("SELECT COALESCE(SUM(amount),0), COUNT(*) FROM transactions WHERE kind='transfer'").fetchone()
-    conn.close()
+    repo = SqliteWalletRepository(db_path)
+    ledger = repo.conn.execute(
+        "SELECT COALESCE(SUM(amount),0), COUNT(*) FROM transactions WHERE kind='transfer'"
+    ).fetchone()
+    repo.close()
     assert ledger[0] == sum(done)
     assert ledger[1] == sum(1 for d in done if d)
 

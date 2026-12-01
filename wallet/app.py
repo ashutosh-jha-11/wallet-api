@@ -1,6 +1,6 @@
 """HTTP layer: request validation, error-to-status mapping, idempotency headers.
 
-All money logic lives in db.py; routes here only translate HTTP to db calls.
+All money logic lives in service.py; routes here only translate HTTP to service calls.
 """
 import hashlib
 import json
@@ -12,7 +12,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictInt
 
-from . import db
+from . import service, sqlite_repository
+from .service import WalletService
+from .sqlite_repository import SqliteWalletRepository
 
 
 def db_path():
@@ -22,21 +24,21 @@ def db_path():
 
 @asynccontextmanager
 async def lifespan(app):
-    db.init(db_path())
+    sqlite_repository.init(db_path())
     yield
 
 
 app = FastAPI(title="Wallet API", lifespan=lifespan)
 
 
-def get_conn():
+def get_service():
     # One connection per request: sqlite3 connections must not cross threads,
     # and FastAPI runs sync routes in a thread pool.
-    conn = db.connect(db_path())
+    repo = SqliteWalletRepository(db_path())
     try:
-        yield conn
+        yield WalletService(repo)
     finally:
-        conn.close()
+        repo.close()
 
 
 # StrictInt rejects "100", 100.5 and true instead of coercing them.
@@ -56,23 +58,23 @@ def _error(status, code, message):
     return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
 
 
-@app.exception_handler(db.NotFound)
+@app.exception_handler(service.NotFound)
 async def _nf(_, e):
     return _error(404, "not_found", str(e))
 
 
 # 409: the request is valid but conflicts with the current balance.
-@app.exception_handler(db.InsufficientFunds)
+@app.exception_handler(service.InsufficientFunds)
 async def _if(_, e):
     return _error(409, "insufficient_funds", str(e))
 
 
-@app.exception_handler(db.InvalidRequest)
+@app.exception_handler(service.InvalidRequest)
 async def _ir(_, e):
     return _error(422, "invalid_request", str(e))
 
 
-@app.exception_handler(db.KeyMismatch)
+@app.exception_handler(service.KeyMismatch)
 async def _km(_, e):
     return _error(422, "idempotency_key_mismatch", str(e))
 
@@ -96,13 +98,13 @@ def health():
 
 
 @app.post("/accounts", status_code=201)
-def create_account(conn=Depends(get_conn)):
-    return db.create_account(conn)
+def create_account(svc=Depends(get_service)):
+    return svc.create_account()
 
 
 @app.get("/accounts/{account_id}")
-def get_account(account_id: int, conn=Depends(get_conn)):
-    return db.get_account(conn, account_id)
+def get_account(account_id: int, svc=Depends(get_service)):
+    return svc.get_account(account_id)
 
 
 @app.post("/accounts/{account_id}/deposits", status_code=201)
@@ -111,9 +113,9 @@ def deposit(
     body: DepositIn,
     request: Request,
     idempotency_key: str | None = Header(None),
-    conn=Depends(get_conn),
+    svc=Depends(get_service),
 ):
-    return db.deposit(conn, account_id, body.amount, idempotency_key, _hash(request, body.model_dump()))
+    return svc.deposit(account_id, body.amount, idempotency_key, _hash(request, body.model_dump()))
 
 
 @app.post("/transfers", status_code=201)
@@ -121,9 +123,9 @@ def transfer(
     body: TransferIn,
     request: Request,
     idempotency_key: str | None = Header(None),
-    conn=Depends(get_conn),
+    svc=Depends(get_service),
 ):
-    return db.transfer(
-        conn, body.from_account_id, body.to_account_id, body.amount,
+    return svc.transfer(
+        body.from_account_id, body.to_account_id, body.amount,
         idempotency_key, _hash(request, body.model_dump()),
     )
