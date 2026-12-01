@@ -44,8 +44,18 @@ curl -s -X POST localhost:8000/transfers -H 'Content-Type: application/json' -H 
 curl -s localhost:8000/health
 ```
 
+## Layout
+
+- `wallet/app.py`: HTTP only (validation, status codes).
+- `wallet/service.py`: business rules and idempotency, no SQL.
+- `wallet/repository.py`: `WalletRepository` protocol, the storage contract.
+- `wallet/sqlite_repository.py`: SQLite implementation (schema, transactions).
+
+See ARCHITECTURE.md for the layering rationale.
+
 ## Decisions
 
+- Rules sit behind a repository interface so they are testable without HTTP and storage can be swapped (e.g. Postgres).
 - Money is integer paise everywhere; amounts are Pydantic `StrictInt`, so `"100"`, `1.5` and `true` are rejected.
 - SQLite with one connection per request, every write in `BEGIN IMMEDIATE`, a conditional `UPDATE ... WHERE balance >= amount`, and a `CHECK (balance >= 0)` constraint as the last line of defence.
 - Idempotency keys are stored in the same transaction as the money movement. Only 2xx responses are stored, so a refused transfer (409) can be retried with the same key after topping up. Reusing a key with a different request gives 422.

@@ -49,14 +49,23 @@ wallet-api/
 ├── .gitignore           # .venv, __pycache__, *.db, .pytest_cache
 ├── wallet/
 │   ├── __init__.py
-│   ├── db.py            # schema, connection, all money logic (the only file that touches SQL)
-│   └── app.py           # FastAPI routes: validation, HTTP status mapping, idempotency
+│   ├── repository.py    # WalletRepository Protocol: the storage contract (no SQL concepts)
+│   ├── sqlite_repository.py  # SqliteWalletRepository: schema, connect/init, PRAGMAs, BEGIN IMMEDIATE (only file with SQL)
+│   ├── service.py       # WalletService: money rules, idempotency, domain errors (no SQL, no HTTP)
+│   └── app.py           # FastAPI routes: validation and HTTP status mapping only
 └── tests/
     ├── conftest.py      # fresh temp DB per test
-    └── test_wallet.py   # all tests
+    ├── test_wallet.py   # HTTP-level tests
+    └── test_service.py  # service tests on a real SQLite file, no HTTP
 ```
 
-Two source files. `db.py` owns correctness; `app.py` is a thin HTTP layer. No services/repositories/models packages.
+### Layers
+
+```
+app.py (HTTP) -> service.py (rules) -> repository.py (interface) -> sqlite_repository.py (SQL)
+```
+
+Business rules are testable without HTTP, and storage can be swapped (e.g. Postgres with `SELECT ... FOR UPDATE`) by writing another `WalletRepository` without touching the service. One repository instance wraps one connection; the app builds one per request.
 
 ---
 
@@ -98,27 +107,27 @@ Notes:
 ## 5. Correctness rules (the important part)
 
 ### 5.1 Connections and transactions
-- `db.connect(path)` returns a new `sqlite3.Connection` with:
+- `sqlite_repository.connect(path)` returns a new `sqlite3.Connection` with:
   - `isolation_level=None` (we control transactions explicitly)
   - `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=5000`
   - `row_factory = sqlite3.Row`
 - **One connection per request** (FastAPI dependency that opens and closes it). Never share a connection across threads.
 - Every write runs inside `BEGIN IMMEDIATE ... COMMIT`. `IMMEDIATE` takes the write lock at the start, so two transfers cannot read-then-write over each other. On any exception: `ROLLBACK` and re-raise.
-- Provide one helper:
+- The repository's `transaction()` context manager does this:
 
 ```python
 @contextmanager
-def tx(conn):
-    conn.execute("BEGIN IMMEDIATE")
+def transaction(self):
+    self.conn.execute("BEGIN IMMEDIATE")
     try:
-        yield conn
-        conn.execute("COMMIT")
+        yield
+        self.conn.execute("COMMIT")
     except BaseException:
-        conn.execute("ROLLBACK")
+        self.conn.execute("ROLLBACK")
         raise
 ```
 
-### 5.2 Transfer algorithm (inside one `tx`)
+### 5.2 Transfer algorithm (inside one `repo.transaction()`)
 1. Validate `from_id != to_id` and `amount > 0` (else `ValidationError`).
 2. Check both accounts exist (else `NotFound`).
 3. Debit with a conditional update, so the check and the write are one statement:
@@ -130,10 +139,10 @@ def tx(conn):
 5. Insert ledger row `kind='transfer'`.
 6. Return `{transaction_id, from_account_id, to_account_id, amount, from_balance, to_balance}`.
 
-### 5.3 Deposit (inside one `tx`)
+### 5.3 Deposit (inside one `repo.transaction()`)
 Account must exist; `amount > 0`; `UPDATE ... balance = balance + :amt`; insert ledger row `kind='deposit'`; return `{transaction_id, account_id, amount, balance}`.
 
-### 5.4 Domain errors (`db.py`)
+### 5.4 Domain errors (`service.py`)
 ```python
 class WalletError(Exception): ...
 class NotFound(WalletError): ...
@@ -155,12 +164,12 @@ class InvalidRequest(WalletError): ...
      - different `request_hash` → `422` `"Idempotency-Key reused with a different request"`
   2. If not found: do the operation, then `INSERT` the key with the response.
 - Only **successful (2xx)** responses are stored. A refused transfer (409) is not stored, so the client can top up and retry with the same key. Document this choice in the README.
-- Implementation shape: `db.py` exposes `run_idempotent(conn, key, request_hash, fn)` which wraps `fn(conn)` in `tx` and does the lookup/insert. Without a key it just runs `fn` in `tx`.
+- Implementation shape: `WalletService._idempotent(key, request_hash, fn)` wraps `fn()` in `repo.transaction()` and does the lookup/save via `get_idempotent`/`save_idempotent`. Without a key it just runs `fn` in a transaction.
 - shortcut: keys never expire; fine for a take-home, add a TTL cleanup in production.
 
 ### 5.7 Persistence
 - DB path from env `WALLET_DB_PATH`, default `wallet.db` in the working dir.
-- `db.init(path)` runs the `CREATE TABLE IF NOT EXISTS` statements on app startup (FastAPI lifespan).
+- `sqlite_repository.init(path)` runs the `CREATE TABLE IF NOT EXISTS` statements on app startup (FastAPI lifespan).
 - Tests pass a temp path, so they never touch `wallet.db`.
 
 ---
@@ -203,7 +212,7 @@ Cheap extras worth having:
 
 Stretch:
 6. `test_idempotent_transfer` — same key twice → same response body, money moved once. Same key with different body → 422.
-7. `test_concurrent_transfers_conserve_money` — create 5 accounts, deposit 10_000 each. Run 200 random transfers (random from/to/amount 1..3000) across 20 threads with `ThreadPoolExecutor`. Each worker opens its **own** connection and calls `db.transfer` directly (or uses its own `TestClient`). Ignore `InsufficientFunds`. Assert: sum of balances == 50_000, every balance >= 0, and `sum(transfer ledger amounts)` matches the successful count's total.
+7. `test_concurrent_transfers_conserve_money` — create 5 accounts, deposit 10_000 each. Run 200 random transfers (random from/to/amount 1..3000) across 20 threads with `ThreadPoolExecutor`. Each worker opens its **own** connection and builds its own `SqliteWalletRepository` + `WalletService` and calls `transfer` (or uses its own `TestClient`). Ignore `InsufficientFunds`. Assert: sum of balances == 50_000, every balance >= 0, and `sum(transfer ledger amounts)` matches the successful count's total.
 8. `test_data_survives_restart` — create account + deposit with one client, close it, build a new app/client on the same DB path, balance is still there.
 
 ---
@@ -230,8 +239,8 @@ Stretch:
 Do these in order. Run `uv run pytest -q` after each step that adds tests.
 
 1. `git init`; create `pyproject.toml`, `.gitignore`, empty package dirs.
-2. `wallet/db.py`: schema, `connect`, `init`, `tx`, errors, `create_account`, `get_account`, `deposit`, `transfer`.
-3. `wallet/app.py`: lifespan calls `db.init`; connection dependency; 4 routes + health; error handlers.
+2. `wallet/repository.py`, `wallet/sqlite_repository.py` (schema, `connect`, `init`, transaction) and `wallet/service.py` (errors, account, deposit, transfer).
+3. `wallet/app.py`: lifespan calls `sqlite_repository.init`; per-request service dependency; 4 routes + health; error handlers.
 4. `tests/conftest.py` + tests 1–5. Green.
 5. Idempotency: `idempotency_keys` table, `run_idempotent`, header on POSTs. Test 6. Green.
 6. Concurrency test 7. Green. Run it 5 times (`for i in 1 2 3 4 5; do uv run pytest -q -k concurrent || break; done`) to check it isn't flaky.
