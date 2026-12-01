@@ -2,6 +2,7 @@ import pytest
 
 
 def new_account(client, deposit=0):
+    """Create an account through the API, optionally funded. Returns its id."""
     acc = client.post("/accounts").json()
     if deposit:
         assert client.post(f"/accounts/{acc['id']}/deposits", json={"amount": deposit}).status_code == 201
@@ -24,9 +25,11 @@ def test_transfer_refused_when_insufficient(client):
     r = client.post("/transfers", json={"from_account_id": a, "to_account_id": b, "amount": 500})
     assert r.status_code == 409
     assert r.json()["error"]["code"] == "insufficient_funds"
+    # Refusal must leave both sides untouched.
     assert (balance(client, a), balance(client, b)) == (300, 0)
 
 
+# Zero, negative, fractional paise, numeric strings and booleans are all refused.
 @pytest.mark.parametrize("amount", [0, -5, 1.5, "100", True])
 def test_invalid_amounts_rejected(client, amount):
     a, b = new_account(client, 1000), new_account(client)
@@ -62,7 +65,9 @@ def test_idempotent_transfer(client):
     r2 = client.post("/transfers", json=body, headers=h)
     assert r1.status_code == r2.status_code == 201
     assert r1.json() == r2.json()
+    # Sent twice, applied once.
     assert (balance(client, a), balance(client, b)) == (600, 400)
+    # Same key with a different body is a client bug, not a replay.
     r3 = client.post("/transfers", json={**body, "amount": 100}, headers=h)
     assert r3.status_code == 422
     assert r3.json()["error"]["code"] == "idempotency_key_mismatch"
@@ -70,6 +75,7 @@ def test_idempotent_transfer(client):
 
 
 def test_concurrent_transfers_conserve_money(client, db_path):
+    """200 random transfers on 20 threads: total stays 50,000 and nothing goes negative."""
     import random
     from concurrent.futures import ThreadPoolExecutor
 
@@ -80,6 +86,7 @@ def test_concurrent_transfers_conserve_money(client, db_path):
     def work(_):
         a, b = random.sample(ids, 2)
         amt = random.randint(1, 3000)
+        # Each worker gets its own connection, like each HTTP request does.
         conn = db.connect(db_path)
         try:
             db.transfer(conn, a, b, amt)
@@ -95,6 +102,7 @@ def test_concurrent_transfers_conserve_money(client, db_path):
     balances = [balance(client, i) for i in ids]
     assert sum(balances) == 50_000
     assert min(balances) >= 0
+    # The ledger must agree with what the workers saw succeed.
     conn = db.connect(db_path)
     ledger = conn.execute("SELECT COALESCE(SUM(amount),0), COUNT(*) FROM transactions WHERE kind='transfer'").fetchone()
     conn.close()
@@ -107,6 +115,7 @@ def test_data_survives_restart(db_path):
 
     from wallet.app import app
 
+    # Two separate app lifecycles on the same file stand in for a process restart.
     with TestClient(app) as c1:
         a = new_account(c1, 700)
     with TestClient(app) as c2:

@@ -1,3 +1,7 @@
+"""HTTP layer: request validation, error-to-status mapping, idempotency headers.
+
+All money logic lives in db.py; routes here only translate HTTP to db calls.
+"""
 import hashlib
 import json
 import os
@@ -12,6 +16,7 @@ from . import db
 
 
 def db_path():
+    # Read per call (not at import) so tests can point each run at a temp file.
     return os.environ.get("WALLET_DB_PATH", "wallet.db")
 
 
@@ -25,6 +30,8 @@ app = FastAPI(title="Wallet API", lifespan=lifespan)
 
 
 def get_conn():
+    # One connection per request: sqlite3 connections must not cross threads,
+    # and FastAPI runs sync routes in a thread pool.
     conn = db.connect(db_path())
     try:
         yield conn
@@ -32,7 +39,8 @@ def get_conn():
         conn.close()
 
 
-
+# StrictInt rejects "100", 100.5 and true instead of coercing them.
+# The upper bound keeps amounts well inside SQLite's 64-bit integer range.
 class DepositIn(BaseModel):
     amount: StrictInt = Field(gt=0, le=10**15)
 
@@ -44,6 +52,7 @@ class TransferIn(BaseModel):
 
 
 def _error(status, code, message):
+    """Every error uses the same shape: {"error": {"code", "message"}}."""
     return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
 
 
@@ -52,6 +61,7 @@ async def _nf(_, e):
     return _error(404, "not_found", str(e))
 
 
+# 409: the request is valid but conflicts with the current balance.
 @app.exception_handler(db.InsufficientFunds)
 async def _if(_, e):
     return _error(409, "insufficient_funds", str(e))
@@ -67,12 +77,15 @@ async def _km(_, e):
     return _error(422, "idempotency_key_mismatch", str(e))
 
 
+# Reshape FastAPI's own 422 body to match the error shape above.
 @app.exception_handler(RequestValidationError)
 async def _rv(_, e):
     return _error(422, "invalid_request", json.dumps(e.errors(), default=str))
 
 
 def _hash(request: Request, body: dict):
+    """Fingerprint of a request, so a reused Idempotency-Key with a different body is caught."""
+    # sort_keys + fixed separators: the same body always hashes the same.
     raw = f"{request.method} {request.url.path} {json.dumps(body, sort_keys=True, separators=(',', ':'))}"
     return hashlib.sha256(raw.encode()).hexdigest()
 
